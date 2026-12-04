@@ -1,0 +1,2 @@
+# 该目录用于存放 SQLite 数据库文件（docker-compose 挂载 ./data:/app/data）。
+# 数据库文件本身不纳入 git（见 .gitignore）。
