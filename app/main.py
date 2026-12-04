@@ -32,7 +32,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
             "- 同一词义跨唱段只能用同一读法；\n"
             "- 唱段—词义二分图的连通分量即“直接/间接共用词义”的牵连单元；\n"
             "- 无解时返回 409 与牵连唱段，保留原定音；\n"
-            "- 一处核对中时，其他连通分量的唱段仍可先确认入账。"
+            "- 一处核对中时，其他连通分量的唱段仍可先确认入账；\n"
+            "- 核对的确认/放弃以条件 UPDATE 原子仲裁先后：放弃先落库则迟到确认 "
+            "409 review_closed 且补录候选回滚、重新发起的新核对保持开放；"
+            "确认先落库则迟到放弃回显 resolved 与定音，不覆盖。"
         ),
     )
 
@@ -141,13 +144,23 @@ def create_app(database_url: str | None = None) -> FastAPI:
         return service.start_review(db, sense_code, payload)
 
     @app.post(f"{API_PREFIX}/reviews/{{review_id}}/resolve", tags=["编校核对"],
-               summary="核对完成：确认或更正该词义读法（与其他定音一并核对）")
+               summary="核对完成：确认/更正该词义读法（原子认领核对，与其他定音一并核对）",
+               description=(
+                   "试算阶段只读，可与放弃并发；落库时用最新定音复核，随后以条件 UPDATE "
+                   "把本条核对 open→resolved 原子认领。若核对已被放弃先落库，返回 "
+                   "409 review_closed 并回显核对终态，本次定音与当场补录候选整体回滚；"
+                   "不会关闭放弃后新开的其他核对。无解返回 409 no_solution，保留原定音且核对仍 open。"))
     def resolve_review(review_id: int, payload: DecisionIn,
                        db: Session = Depends(get_db)) -> dict[str, Any]:
         return service.resolve_review(db, review_id, payload)
 
     @app.post(f"{API_PREFIX}/reviews/{{review_id}}/abandon", tags=["编校核对"],
-               summary="放弃本次核对（不定音）")
+               summary="放弃本次核对（open→abandoned 原子落库；已确认则回显已确认状态）",
+               description=(
+                   "条件 UPDATE 仅在 status=open 时生效：放弃胜出返回 200 "
+                   "outcome=abandoned；重复放弃返回 200 outcome=already_abandoned；"
+                   "若确认已先落库（resolved），迟到的放弃不会覆盖定音与状态，"
+                   "返回 200 outcome=already_resolved 并附带当前 decision。"))
     def abandon_review(review_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
         return service.abandon_review(db, review_id)
 

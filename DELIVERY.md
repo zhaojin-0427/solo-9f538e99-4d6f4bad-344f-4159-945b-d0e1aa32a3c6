@@ -1,161 +1,315 @@
-# 交付报告：戏班审音 API（FastAPI + SQLite + Docker Compose）
+# 交付报告（第二轮）：核对确认/放弃接口的竞争修复
 
-交付日期：2026-12-04　工作目录：`/workspace`（git 分支 `main`，基线提交 `2d241b1`）
+日期：2026-12-04　工作目录：`/workspace`（git 仓库 `main`，基线提交
+`ebc8b62 GSB solo-baseline-... initial: platform archive`）
+
+本轮任务：修复“核对已放弃后迟到确认仍写定音、并顺带关闭放弃后新开核对”
+以及“确认先落库后迟到放弃覆盖已确认状态”两类竞争缺陷；保证两种入账顺序
+下状态一致，并实测“放弃后重新发起”与“补录失败回滚”；用 Docker Compose
+挂载原 SQLite 卷启动并在 `/docs` 演示。
 
 ---
 
-## 一、需求对照与已实现内容
+## 一、修复前：缺陷已确定性复现
 
-| 任务要求 | 实现位置 | 状态 |
-|---|---|---|
-| 用 FastAPI 做审音 API，从 `/docs` 试用 | `app/main.py`（应用工厂 + 14 个路由），`GET /` 跳转 `/docs`，Swagger 中文说明 | ✅ |
-| 录入每句的唱段、句末词词义编号、所需平仄 | `POST /api/acts`（`schemas.ActImport`：折→唱段 Passage→句 Line；`text` 唱词、`sense_code` 词义编号、`required_tone` 平仄）；按编号 upsert，带引用/重复/平仄校验（422） | ✅ |
-| 给各词义填候选读法及各自韵部和平仄 | `models.WordSense/Reading`、`schemas.SenseIn/ReadingIn`；一个词义可挂多个候选读法（`reading`、`rhyme_group`、`tone`） | ✅ |
-| 读法得合该句平仄 | `solver.tone_eligible_readings`：读法平仄须满足该词义出现的**每一句**；API 候选带 `tone_matches_line`、`tone_eligible` 标记 | ✅ |
-| 每段句末须同韵 | 求解器对每个唱段做韵部等式约束；由“段内同韵 + 同词义跨段同读法”推出**连通分量内共用一个韵部**，以韵部集合交集求解 | ✅ |
-| 同一词义跨段只用同一读法 | 词义是 CSP 唯一变量、`Decision` 对 `sense_id` 唯一；求解器每个词义只分配一个 reading；写入定音即全局锚点 | ✅ |
-| 查唱段时列出各句仍能和全折搭配的读法 | `GET /api/acts/{code}/audit` 与 `GET /api/passages/{code}/audit`：每句列出全部候选，标注 `compatible_with_act`（以**其他词义已定音**为锚点、本词义可更正时仍存在全折解）、`is_current_decision`，并返回分量解与冲突 | ✅ |
-| 编校确认或更正某词义读法，与入账时其他定音一并核对 | `POST /api/senses/{code}/decision` 与 `POST /api/reviews/{id}/resolve`：用“现有全部定音 + 本次拟议”求解牵连分量，通过才原子写入；支持 `reading_id`/`reading_code`/内联新读法三种指定方式与 `confirm/correct` 动作推断 | ✅ |
-| 无解就列出这一处牵连的唱段，保留原定音 | 冲突返回 `409 no_solution`，负载含 `implicated_passages`（所在连通分量全部唱段，即直接/间接共用词义的牵连范围）、`conflicts`（结构化诊断）、`current_decision`、`proposed_reading`；判定在写入前，请求会话回滚，**原定音不动**（有专项测试验证内联新读法也随回滚消失） | ✅ |
-| 一处在核对，无直接/间接共用词义的唱段仍可先确认入账 | `Review`（open/resolved/abandoned）+ `POST /api/senses/{code}/check`（带拟议读法与可行性预览）；`POST /api/passages/{code}/ledger` 只检查本唱段所在分量：分量内有 open 核对→`409 review_in_progress`，有未定音词义→`409 unset_senses`；其他分量正常入账。演示折 C2（CD-03 花/纱）在 C1 核对期间成功入账 | ✅ |
-| 用 SQLite 存唱词和定音 | SQLAlchemy 2.0 + SQLite，8 张表：`acts / passages / lines / word_senses / readings / decisions / reviews / ledger_entries`；默认 `./data/shenyin.db`，`DATABASE_URL` 可覆盖；有跨进程重启持久化测试 | ✅ |
-| Docker Compose 启动 | `Dockerfile`（python:3.12-slim）、`docker-compose.yml`（8000 端口、`./data` 挂载、健康检查）、`scripts/docker-entrypoint.sh`（启动前幂等 `python -m app.seed` 再启 uvicorn） | ✅ 文件齐备；⚠️ 本沙箱无 Docker 运行时，未实际构建（见第四节） |
-| 交付前核对改动并自测关键功能，写明已实现/实测/待补 | 本报告；20 个 pytest 用例 + 24 项真实 HTTP 走查全部通过 | ✅ |
+基线代码（本轮未改前）的 HTTP 顺序流程其实已有 `status != "open"` 快速
+拦截，但 `resolve`/`abandon` 与 `apply_decision` 共用请求级会话，存在
+TOCTOU 与陈旧身份映射丢失更新。我用两个多会话交错脚本（复刻“请求已通过
+状态检查、正在试算/写库时另一请求落库”的窗口）**100% 复现**了任务书描述
+的损坏：
 
-### 关键设计：连通分量即“牵连单元”
+**复现 A —— 放弃先落库，迟到确认错误胜出（脚本 `/tmp/race-repro/interleave_repro.py`）**
 
-把唱段与词义建成二分图（句是边）。段内句末同韵、共享词义只能有一个读法，
-两条等式约束沿图传递，因此一个连通分量内所有唱段必须同韵。求解退化为：
+交错顺序：S1（resolve 会话）先 `get_review(R1)` 载入 `open` → S2
+`abandon(R1)` 提交 `abandoned` → S3 重新发起 `R2=open` → S1 继续执行
+`apply_decision(..., review_id=R1)`（内联补录中东新候选
+`RD-XING-LATE-NEW`）。修复前最终落库：
 
 ```
-分量可行韵部 = ∩ 每个词义“平仄合格候选读法”的韵部集合
-             ∩ 各已定音读法钉住的韵部
+review #1 YX-XING-01 status=resolved   # 放弃被迟到确认覆盖
+review #2 YX-XING-01 status=resolved   # 放弃后新开的 R2 被顺带关闭！
+decision YX-XING-01 = RD-XING-LATE-NEW  # 本应失败的补录候选/定音写入
+readings = [RD-XING-XING, RD-XING-HANG, RD-XING-LATE-NEW]  # 候选未回滚
+CD-01 ledger: OK                         # 新核对把关失效，提前入账
 ```
 
-交集非空即有解，并可逐读法判断它是否参与某个解；交集为空或平仄矛盾即无解，
-诊断会给出“哪个唱段被哪个词义逼到哪个韵部”的链条（`rhyme_clash`）或
-定音韵部冲突（`fixed_rhyme_clash`）、平仄冲突（`decision_tone_mismatch` /
-`no_tone_eligible_reading`）。这与“直接或间接共用词义”的业务表述严格对应，
-也天然支持按分量隔离入账。
+根因：
+
+1. `apply_decision` 先试算、后写 Decision，最后用
+   `select(Review).where(status=='open')` 把**该词义全部 open 核对**循环
+   置 `resolved`，并对 `review_id` 再用身份映射里的陈旧实例赋值——既覆盖
+   了已提交的 `abandoned`，又误关了窗口内新开的 R2。
+2. `_resolve_target_reading` 对内联新候选立即 `db.flush()`，补录候选与
+   定音不在同一“成功才提交”的仲裁点之后；失败路径虽靠请求回滚，但状态
+   仲裁缺失使迟到确认根本不该进入写阶段。
+3. `abandon_review` 对会话早先载入的 ORM 对象直接改状态并 `commit`，
+   无条件 `UPDATE ... WHERE id=?`（无 `status='open'` 守卫），会把并发
+   已提交的 `resolved` 覆盖成 `abandoned`。
+
+**复现 B —— 确认先落库，迟到放弃覆盖（脚本 `/tmp/race-repro/interleave_repro2.py`）**
+
+S_ab 先载入 R1=`open` → S_resolve 完整 `resolve` 提交
+（R1=`resolved` + 定音 `RD-XING-XING`）→ S_ab 执行旧的
+`abandon_review`。修复前结果：
+
+```
+late abandon returns: abandoned
+FINAL R1 status=abandoned        # 已确认状态被陈旧对象覆盖
+FINAL decision=RD-XING-XING     # 定音本身还在，但核对状态与定音矛盾
+```
 
 ---
 
-## 二、已实现的 API（`/docs` 可见全部中文说明）
+## 二、修复方案（改动均在 `/workspace`）
 
-- 系统：`GET /`（→/docs）、`GET /health`、`GET /api`（目录）
-- 录入/档案：`POST /api/acts`、`GET /api/acts`、`GET /api/acts/{act_code}`
-- 审音查询：`GET /api/acts/{act_code}/audit`、`GET /api/passages/{passage_code}/audit`
-- 核对/定音：`POST /api/senses/{sense_code}/check`、
-  `POST /api/reviews/{review_id}/resolve`、`POST /api/reviews/{review_id}/abandon`、
-  `POST /api/senses/{sense_code}/decision`、`GET /api/senses/{sense_code}`
-- 入账：`POST /api/passages/{passage_code}/ledger`、`GET /api/acts/{act_code}/ledger`
+### 1. `app/service.py`：核对状态机改为 SQL 条件更新仲裁
 
-错误约定：业务冲突 409（`no_solution / review_in_progress / unset_senses /
-review_closed / code_conflict`），资源不存在 404，读法归属错误 404，
-请求体校验 422。
+- 新增 `_claim_review_status(db, review_id, new_status, now)`：执行
+  `UPDATE reviews SET status=:new, resolved_at=:now WHERE id=:id AND status='open'`
+  （Core 表更新，**不经过身份映射**），以 `rowcount == 1` 判断本次转移
+  是否胜出。`resolve` 认领 `resolved`，`abandon` 认领 `abandoned`，
+  两个方向用同一仲裁原语。
+- 新增 `_close_open_reviews_for_sense(...)`：直接 `POST /senses/{code}/decision`
+  路径原子关闭该词义当前 open 核对（保留原语义，但不再逐对象脏写）。
+- `abandon_review` 重写为幂等 reconcile 契约：
+  - 条件更新命中 → `200 {review, outcome:"abandoned", changed:true}`；
+  - 0 行且当前 `abandoned` → `200 {outcome:"already_abandoned", changed:false}`
+    （重复放弃幂等，与旧行为兼容）；
+  - 0 行且当前 `resolved`（确认先落库）→ **不覆盖**，`200` 返回
+    `{review: resolved, outcome:"already_resolved", changed:false,
+      decision:<当前定音>, message}`，即任务要求的“放弃就返回已确认的
+    状态，保留定音”。
+- `resolve_review` 保留入口 `status != "open"` 的快速 409
+  `review_closed`（顺序性迟到请求），并在成功后 `expire_all()` 重读核对行。
 
-随包演示数据（`app/demo_data.py`，原创拟古唱词）：
+### 2. `apply_decision` 重构为四个阶段（`review_id` 仅认领本条）
 
-1. `zhe-chunyuan`《春院》：C1=`CD-01/CD-02` 共用 `YX-XING-01`（行：xíng 中东平 /
-   háng 江阳平），被已种子定音的“风/青”（中东）约束；C2=`CD-03`（花/纱→发花）
-   与 C1 无共用词义。种子预置风/青/花/纱 4 条定音，“行”留待编校操作。
-2. `zhe-wujie`《错韵》：`CD-X1` 被“风”逼到中东、`CD-X2` 被“阳”逼到江阳，
-   经共用“行”链合 → 全折无解，用于查看牵连唱段诊断。
+1. **只读试算**：解析目标读法；内联补录候选只 `db.add`、**不 flush**，
+   新增 `_inject_proposed_reading` 用临时负 id（`-1`）把拟议读法覆盖进
+   求解模型（已存在候选则以请求值替换同 id 条目）。此阶段不持写锁，
+   “试算结束前另一位编校放弃并重新发起”的窗口真实开放。无解立即
+   `409 no_solution`，会话回滚，原定音/候选/核对状态不变。
+2. **同事务落库**：试算通过后才 `flush` 新候选取得主键，随后 upsert
+   `Decision` 并 `flush`——补录候选与成功定音在同一事务，一起提交或
+   一起回滚。
+3. **落库时复核**：`db.expire_all()` 后 `build_model` 重建模型（读到本
+   事务刚写的定音与并发会话已提交的其他定音），用 `final_model.fixed`
+   再跑一次牵连分量求解；此时无解同样抛 `409 no_solution` 并回滚，
+   核对尚未被认领、保持 `open`（落实“确认仍须按落库时的其他定音核对”
+   与“核对无解时保留原定音和开放状态”）。
+4. **状态仲裁**：resolve 路径只对传入的 `review_id` 做条件认领；认领
+   失败（说明该核对在试算/落库期间已被 abandon 先落库）→ 显式
+   `db.rollback()` 撤销定音与补录候选，重读核对终态，抛
+   `409 review_closed`，负载含 `review`（abandoned 终态）与
+   `current_decision`。**不再关闭任何其他核对**——放弃后新开的 R2 原样
+   保持 `open`。成功才继续把牵连唱段旧入账快照标 `stale` 并 `commit`。
+
+### 3. `app/database.py`：SQLite 写锁等待
+
+`make_engine` 对 SQLite 增加 `timeout=30`（pysqlite busy_timeout），
+并发 resolve/abandon 争抢写锁时等待而非立即 `database is locked`；
+本轮全部并发实测日志中无 lock 错误。
+
+### 4. `app/main.py`：`/docs` 说明同步
+
+更新 resolve/abandon 两个路由的 `summary`/`description` 与 API 总览描述，
+Swagger 中可直接读到两种顺序的状态码与回滚/保留语义（最终服务
+`/openapi.json` 已含新摘要，13 个路径不变）。
+
+### 5. 新增测试与演示脚本
+
+- `tests/test_review_race.py`（**新增 8 个用例**）：
+  1. `test_abandon_reinitiate_late_resolve_409_new_review_keeps_gate`
+     （HTTP 全顺序：放弃 R1→重开 R2→迟到 R1 内联补录确认 409→候选
+     回滚/原定音空→R2 挡 CD-01/CD-02→R2 确认 xíng→两段中东入账）；
+  2. `test_confirm_first_then_late_abandon_returns_resolved_state`
+     （确认先落库，迟到放弃 200 `already_resolved` + 定音回显，状态不
+     被覆盖，重复 resolve 仍 409，可入账）；
+  3. `test_review_resolve_inline_feasible_candidate_saved_with_decision`
+     （核对 resolve 内联可行新候选随定音保存）；
+  4. `test_no_solution_on_resolve_keeps_original_decision_and_open_review`
+     （已有 xíng 原定音时内联江阳补录无解 → 409 `no_solution`，原定音
+     保留、补录候选消失、核对仍 open 并继续挡账，放弃后可入账）；
+  5. `test_double_abandon_is_idempotent`；
+  6. `test_interleave_abandon_commits_first_stale_resolve_loses`
+     （双会话确定性交错，即复现 A 的断言版）；
+  7. `test_interleave_confirm_commits_first_stale_abandon_does_not_overwrite`
+     （复现 B 的断言版）；
+  8. `test_threaded_resolve_abandon_race_has_consistent_winner`
+     （12 个独立词义各起屏障对齐的两线程同时 resolve/abandon，半数 resolve
+     带内联补录；逐词义断言唯一赢家、响应与库内状态/定音/候选完全一致、
+     无非预期异常）。
+- `scripts/review_order_demo.py`（**新增**，仅标准库）：对真实 HTTP 服务
+  演示两种入账顺序 + 补录无解失败 + 8 对真实线程竞争 + `/docs` 检查，
+  自建带时间戳的独立演示折，可重复执行，不污染种子走查数据。
+
+### 6. 文档
+
+`README.md` 更新接口表、新增“4.1 核对确认/放弃的两种入账顺序（并发修复
+演示）”（含顺序-响应-终态对照表与复跑命令）、测试清单（28 用例）、
+错误码契约（abandon 对 resolved 走 200 reconcile）、目录结构与已知边界。
 
 ---
 
-## 三、实测记录（均在本交付环境真实执行）
+## 三、修复后两种顺序的契约（与任务书逐条对应）
 
-环境：Debian 12 / Python 3.11.2（无系统 pip，已 bootstrap pip 并装用户态依赖：
-fastapi 0.165.1、uvicorn、sqlalchemy 2.1.9、pydantic 2.14.4、pytest 9.2.0、httpx）。
+| 任务要求 | 实现与实测对应 |
+|---|---|
+| 放弃先落库，旧确认返回 409，说明核对已结束，原定音和候选照旧 | 条件认领失败 → `409 review_closed`，负载回显 `status=abandoned`；事务回滚使定音不写、内联候选不留；curl 种子折与 pytest 交错均验证 |
+| 确认时即使顺手补录新候选，另一编校也能在试算结束前放弃并重新发起 | 试算阶段只读、新候选不 flush，竞争窗口开放；多线程压测与双会话交错覆盖 |
+| 新核对保持开放，牵连唱段仍须等核对结束才能入账 | resolve 只认领指定 review_id，不再批量关闭；R2 open 时 CD-01/CD-02 恒为 `409 review_in_progress`，R2 结束后才入账 |
+| 确认先落库，放弃返回已确认状态，保留定音 | abandon 条件更新 0 行 → 200 `outcome=already_resolved` + `decision`；库内 review 仍 `resolved`、Decision 不动 |
+| 确认仍须按落库时的其他定音核对 | 写入后 `expire_all` 重建模型并用 `final_model.fixed` 终核；阶段 1 试算 + 阶段 3 落库复核双保险 |
+| 补录候选随成功定音一起保存 | 新候选延迟到试算通过后 flush，与 Decision 同事务 commit；测试 3/压测确认赢家候选存在 |
+| 核对无解时保留原定音和开放状态 | 无解在认领前抛出并回滚；测试 4 断言 decision 不变、候选回滚、`open_reviews` 仍含该核对 |
+| Docker Compose 挂载原 SQLite 卷启动，/docs 演示两种顺序 | 见第四节第 4 条：本沙箱无 Docker runtime，已用 compose 同款命令/挂载源库等价实测，compose 字段静态核对通过；待有 Docker 环境复验 |
 
-1. **静态检查**：`python -m compileall app scripts tests` → `COMPILE_OK`；
-   `sh -n scripts/docker-entrypoint.sh` → 语法 OK；
-   `docker-compose.yml` 经 PyYAML 解析，服务/端口/`DATABASE_URL=sqlite:////app/data/shenyin.db`/
-   `./data:/app/data` 挂载/healthcheck 字段核对无误。
-2. **自动化测试**：`python -m pytest -v` → **20 passed**（约 2.7s）。
-   - `tests/test_solver.py`（8 个）：平仄别名归一、平仄过滤、同词义跨句平仄矛盾、
-     二分图分量拆分、共享词义的跨段同韵链条冲突、韵部对齐有解、其他定音收窄候选、
-     定音平仄不符。
-   - `tests/test_api.py`（12 个）：health/docs/openapi、空列表、录入引用/平仄校验、
-     决策三选一校验、审计候选兼容性、无解折牵连诊断、**完整工作流
-     （核对预览冲突→无关唱段先入账→牵连唱段被阻→resolve 正解→三段入账→
-     错误更正 409 且保留 xíng 原定音）**、未定音阻止入账、内联新读法可行与
-     冲突回滚、放弃核对、跨 app 重启 SQLite 持久化。
-3. **真实 HTTP 端到端走查**：用临时库 `sqlite:////tmp/shenyin-verify.db` 执行
-   `python -m app.seed --reset` 后，后台启动
-   `python -m uvicorn app.main:app --host 127.0.0.1 --port 8123`，运行
-   `python3 -I scripts/walkthrough.py http://127.0.0.1:8123` →
-   **24 项断言全部 ✅（24 通过，0 失败）**。
-4. **文档与接口抽查（curl）**：`GET /docs` → `200 text/html`（含 swagger）；
-   `/openapi.json` → 13 个路径全部注册；重复触发错误更正
-   `POST /api/senses/YX-XING-01/decision {"reading_code":"RD-XING-HANG"}`
-   → `HTTP 409`，`error=no_solution`，`implicated_passages=['CD-01','CD-02']`，
-   `current_decision=RD-XING-XING（中东）`，冲突类型 `fixed_rhyme_clash`。
-   uvicorn 日志无 Traceback/500（仅有预期的 409 记录）。
-5. **SQLite 落库直查**：8 张表齐全；行数 acts=2、passages=5、lines=10、
-   word_senses=8、readings=10、decisions=5、reviews=1、ledger_entries=3；
-   定音为 4 条种子 + `YX-XING-01→RD-XING-XING(confirm)`；
-   入账 `CD-01=中东 v1 stale=0`、`CD-02=中东 v1`、`CD-03=发花 v1`；
-   核对记录 #1 为 `resolved`、`preview_feasible=0`、拟议读法
-   `RD-XING-HANG（江阳·平）`——与业务叙事完全一致。
-6. **按文档默认路径复验**：删除临时产物后执行 `python -m app.seed --reset`
-   （生成 `./data/shenyin.db`），以文档中的默认命令
-   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 启动，再次运行
-   `scripts/walkthrough.py http://127.0.0.1:8000` → **24/24 通过**。
-   复验后已停止服务器并删除运行态 `data/shenyin.db` 与 `__pycache__/.pytest_cache`，
-   交付目录只保留源码与 `data/.gitkeep`（`*.db`、缓存均在 `.gitignore` 中）。
+---
 
-复现命令：
+## 四、实测情况（均在本交付环境真实执行）
+
+环境：Debian 12 容器（`/.dockerenv` 存在但**无 docker/podman/containerd
+CLI、无 `/var/run/docker.sock`、无 CAP_SYS_ADMIN、user namespace 被禁**，
+用户 `node` 无 sudo）；Python 3.11.2（系统无 pip/ensurepip，已 bootstrap
+pip 26.3 并 `pip install --user -r requirements-dev.txt`：
+fastapi 0.165.1、sqlalchemy 2.1.9、pydantic 2.14.4、pytest 9.2.0、
+httpx 0.29.0、uvicorn 0.55.0）。
+
+1. **静态检查**：`python3 -m compileall app scripts tests` →
+   `COMPILE_OK`；`docker-compose.yml` 经 PyYAML 解析，核对
+   `ports=["8000:8000"]`、`DATABASE_URL=sqlite:////app/data/shenyin.db`、
+   `volumes=["./data:/app/data"]`、healthcheck 与 Dockerfile CMD
+   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 一致。
+2. **自动化测试**：`python3 -m pytest -q` → **28 passed**
+   （`test_solver.py` 8 + `test_api.py` 12 + 新增 `test_review_race.py` 8，
+   约 5s）。新增竞争文件单独连跑 4 轮均 `8 passed`，多线程用例无抖动；
+   修复前基线为 20 passed（新增文件不存在）。
+3. **交错复现脚本回归**：修复后重跑 `/tmp/race-repro/interleave_repro.py`
+   与 `interleave_repro2.py`：
+   - 场景 A 输出 `LATE RESOLVE REJECTED: 409 review_closed ...`，终态
+     R1=`abandoned`、R2=`open`、decision=None、候选仅原始两条、
+     `CD-01 ledger blocked: 409 review_in_progress`；
+   - 场景 B 输出 `late abandon returns: resolved`，终态
+     R1=`resolved`、decision=`RD-XING-XING`、CD-01 入账 OK。
+4. **Docker Compose 等价启动（挂载原 SQLite 卷）**：
+   - 按 compose 挂载约定，宿主机挂载源即 `/workspace/data`；执行
+     `DATABASE_URL="sqlite:////workspace/data/shenyin.db" python3 -m app.seed --reset`
+     生成卷库（与容器入口 `python -m app.seed` 首次建库+灌数等价；
+     compose 内路径 `/app/data/shenyin.db` 经 `./data:/app/data` 映射到
+     同一文件）。
+   - 以 compose 同款命令启动：
+     `DATABASE_URL=sqlite:////workspace/data/shenyin.db python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000`
+     → `/health` 200，`/docs` 200 含 swagger，`/openapi.json` 13 路径，
+     新路由摘要生效。
+   - 说明：本沙箱无法运行 `docker compose up`（无 daemon/CLI/权限），
+     故未产出容器构建日志；应用层、数据库文件、端口、环境变量与入口
+     seed 均按 compose 配置等价执行。Docker 复验命令见第六节。
+5. **两种入账顺序演示（最终代码 + 干净卷，真实 HTTP）**：
+   `python3 scripts/review_order_demo.py http://127.0.0.1:8000`
+   → 退出码 0，**31 项断言全部 ✅（0 失败）**：
+   - `/docs`/OpenAPI 2 项；
+   - 顺序一 14 项（R1 冲突预览→放弃→R2 新 id open→迟到 R1 内联补录
+     409 review_closed→候选无 `LATE` 残留/原定音空→R2 唯一开放→
+     P1/P2 均 409 review_in_progress→R2 确认 xíng→两段中东入账→
+     折内 2 条记录）；
+   - 顺序二 + 补录失败 11 项（R3 确认 resolved→迟到放弃 200
+     already_resolved 且回显 xíng→库内定音保留/无开放核对→唱段中东
+     入账；R4 内联江阳无解补录→409 no_solution、current_decision=xíng、
+     坏候选回滚、R4 仍 open→放弃收尾）；
+   - 并发仲裁 4 项（8 对线程全部正常结束、每对唯一赢家且终态/定音/
+     候选一致、全程无 5xx；本轮 8 对均为 abandon-win，确认赢家路径由
+     pytest 12 对压测与顺序二覆盖）。
+6. **原走查无回归**：同一最终服务上
+   `python3 scripts/walkthrough.py http://127.0.0.1:8000`
+   → **24 通过，0 失败**（含春院完整工作流、3 条入账、错误更正 409
+   保留 xíng、错韵折诊断、`/docs`）。
+7. **原始种子折 curl 凭证**（`/tmp/race-repro/canonical_curl.sh`，
+    transcript `/tmp/canonical-curl-transcript.log`）：对
+   `zhe-chunyuan` 的 `YX-XING-01` 实测 `#16` 放弃 200 abandoned →
+   重开 `#17` open → 迟到 `#16` 带 `RD-XING-CURL-LATE` 内联确认 →
+   `HTTP 409 review_closed` → `GET /api/senses/YX-XING-01` 显示
+   候选仍仅 `[RD-XING-XING, RD-XING-HANG]`、decision=RD-XING-XING、
+   open_review_ids=[17] → `CD-01/ledger` 409 review_in_progress
+   （负载含 open_reviews #17）→ `#17` resolve xíng 200（changed=false）
+   → CD-01 入账 200。
+8. **服务日志与卷直查**：最终服务日志状态码统计 `68×200 / 14×409`，
+   `Traceback/database is locked/500` 计数为 0；用 sqlite3 只读直查
+   `data/shenyin.db`：8 张表齐全；17 条核对全部为
+   resolved/abandoned 终态、`open` 计数 0；`YX-XING-01` 候选无任何
+   `%LATE%/%BADNEW%/%INTERLEAVE%` 残留；竞争折 RC* 词义 decisions=0
+   （放弃赢家）；种子折 ledger 为 CD-01 中东 v1 stale=0、CD-02 中东
+   v1、CD-03 发花 v1。
+
+复现命令（本机或有 Docker 的环境）：
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q
-python -m app.seed --reset
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-python3 scripts/walkthrough.py http://127.0.0.1:8000
-# 或在有 Docker 的机器上：
-docker compose up --build   # 然后打开 http://localhost:8000/docs
+python -m pytest -q                                   # 28 passed
+
+# 有 Docker：
+docker compose up --build                              # 挂载 ./data，入口自动 seed
+python3 scripts/review_order_demo.py http://127.0.0.1:8000   # 31/31
+python3 scripts/walkthrough.py http://127.0.0.1:8000          # 24/24
+
+# 无 Docker 的等价本地运行（即本轮实测方式）：
+DATABASE_URL="sqlite:///$PWD/data/shenyin.db" python -m app.seed --reset
+DATABASE_URL="sqlite:///$PWD/data/shenyin.db" \
+  python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+python3 scripts/review_order_demo.py http://127.0.0.1:8000
 ```
 
 ---
 
-## 四、待补事项 / 已知限制
-
-1. **Docker Compose 未在本沙箱实际启动**：该环境没有 `docker`/`podman`/容器
-   socket（`docker: command not found`），故只做了 compose YAML 解析与
-   Dockerfile/入口脚本的静态核对；应用本身已用同款 uvicorn 命令与默认 SQLite
-   路径完整实测。请在装有 Docker Engine + Compose v2 的环境执行
-   `docker compose up --build` 做一次容器复验（入口会自动 seed，`/docs` 可直接试用）。
-2. **无鉴权与多人并发控制**：`reviewer` 仅为记录字段，未做登录/权限；SQLite
-   单文件 + 请求级会话，未加写锁/队列，适合编校小组单机或少量并发。
-3. **Schema 演进**：建表用 `Base.metadata.create_all`，未引入 Alembic；后续字段
-   变更需要补迁移脚本。
-4. **音韵数据为录入驱动**：韵部按字符串精确同韵判定，平仄归一支持
-   `平/仄/平声/仄声/ping/ze` 等别名，但未内置十三辙/中原音韵韵表、多音字
-   自动注音或句内平仄谱；候选读法的韵部/平仄由录入人（或后续导入器）负责。
-5. **审计历史较轻**：定音只保留当前值与 `updated_at`；入账每唱段一条记录，
-   含快照、`version` 与 `stale` 标记（定音变更后旧快照标 stale，重新入账刷新
-   版本），尚未做不可变的逐次操作事件流。
-6. **无独立前端**：试用界面即 FastAPI 自带 Swagger `/docs`（任务指定的试用方式）；
-   未开发编校专用页面。
-7. 演示唱词为说明规则用的原创拟古短句，不代表真实剧目校勘数据；接入真实戏档时
-   用 `POST /api/acts` 批量导入即可，编号体系需在导入前统一。
-
-## 五、交付文件清单
+## 五、本轮改动文件清单
 
 ```
-Dockerfile / docker-compose.yml / requirements.txt / requirements-dev.txt
-README.md / DELIVERY.md / pytest.ini / .gitignore / .dockerignore
-app/
-  __init__.py  main.py  schemas.py  models.py  database.py
-  solver.py    service.py  demo_data.py  seed.py
-scripts/
-  docker-entrypoint.sh  walkthrough.py
-tests/
-  conftest.py  test_solver.py  test_api.py
-data/.gitkeep
+app/database.py                 # SQLite busy_timeout=30s
+app/service.py                  # 核心：条件更新状态仲裁、apply_decision 四阶段、
+                                #   内联候选延迟落库+内存试算覆盖、resolve 只认领
+                                #   本条、abandon 幂等 reconcile 契约
+app/main.py                     # /docs 路由说明与 API 描述更新（行为路由不变）
+README.md                       # 两种顺序语义、演示脚本、28 测试、错误契约、目录
+DELIVERY.md                     # 本报告（重写为第二轮修复报告）
+tests/test_review_race.py       # 新增：8 个竞争/顺序回归用例
+scripts/review_order_demo.py    # 新增：31 项断言的两种顺序+并发 HTTP 演示
 ```
 
-改动均在 `/workspace` 工作区（当前为未跟踪的新文件，基线为 `main` 最新提交
-`2d241b1`）。按约定未自行创建 git 提交；如需入库可再执行提交。
+未改动：`app/solver.py`、`app/models.py`、`app/schemas.py`、
+`app/demo_data.py`、`app/seed.py`、`scripts/walkthrough.py`、
+`tests/test_api.py`、`tests/test_solver.py`、`Dockerfile`、
+`docker-compose.yml`、`scripts/docker-entrypoint.sh`。
+
+按约定**未创建 git 提交**。注意：本工作区 git 索引在归档解包时处于
+“基线文件全部 staged-delete、工作区文件为未跟踪”的状态（`git status`
+中 `D ` 与 `?? app/` 并存），实际内容与 HEAD 基线一致后再叠加本轮修改；
+如需入库，需由使用者执行 `git add -A && git commit`（提交信息末尾按要求
+附 `Co-Authored-By: Claude Code <noreply@anthropic.com>`）。
+
+---
+
+## 六、待补项 / 已知限制
+
+1. **Docker Compose 未在本沙箱实际构建/启动**（环境无 docker/podman、
+   无 socket、无 root/能力/用户命名空间）。已完成 compose YAML 静态核对、
+   挂载源库 `./data/shenyin.db` 的 seed 与同款 uvicorn 命令的完整等价
+   实测（31+24 项 HTTP 断言、零 5xx）。请在装有 Docker Engine + Compose
+   v2 的环境执行 `docker compose up --build` 后运行
+   `python3 scripts/review_order_demo.py` 做容器内复验；容器内
+   `DATABASE_URL=sqlite:////app/data/shenyin.db` 与宿主机
+   `./data/shenyin.db` 是同一挂载文件。
+2. **并发粒度为“核对状态转移原子 + SQLite 写锁串行化短事务”**：已覆盖
+   任务书的确认/放弃竞争；但 `start_review` 的“查 open→插新行”在两个
+   check 请求极端并发下仍可能产生两条 open（任务未要求，正常 UI 单编校
+   流程复用同一 open）。如需强约束，可加部分唯一索引
+   `CREATE UNIQUE INDEX IF NOT EXISTS uq_review_one_open_per_sense
+   ON reviews(sense_id) WHERE status='open'`（未默认加入：对已存在多条
+   open 的旧卷建索引会失败；条件仲裁逻辑不依赖它）。
+3. **无鉴权/身份体系**：`reviewer` 仅记录字段；仍无业务级操作事件流与
+   跨请求队列（SQLite 单文件适合小组单机）。
+4. **Schema 演进仍靠 `Base.metadata.create_all`**，未引入 Alembic；本轮
+   未改表结构（只改事务/SQL 写法与连接参数），旧卷可直接使用。
+5. 音韵数据仍为录入驱动（字符串精确同韵、平仄别名归一），无韵书映射与
+   自动注音；无独立前端，试用界面为 Swagger `/docs`。
+6. 本轮实测后为便于干净交接，已将挂载卷 `data/shenyin.db` 重置为仅含
+   种子数据的状态（`data/*.db` 在 `.gitignore` 中）；如需保留本轮演示
+   数据可重新运行 `scripts/review_order_demo.py`。

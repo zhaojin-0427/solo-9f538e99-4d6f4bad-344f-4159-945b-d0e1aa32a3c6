@@ -29,7 +29,13 @@ class Base(DeclarativeBase):
 
 def make_engine(url: str | None = None):
     url = url or database_url()
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    if url.startswith("sqlite"):
+        # check_same_thread=False：FastAPI 同步路由在线程池中使用请求级会话；
+        # timeout=30 即 sqlite3 的 busy_timeout：核对确认/放弃并发争抢写锁时
+        # 等待最多 30s，而不是立刻抛 “database is locked”。
+        connect_args = {"check_same_thread": False, "timeout": 30}
+    else:
+        connect_args = {}
     engine = create_engine(url, connect_args=connect_args, future=True)
     return engine
 

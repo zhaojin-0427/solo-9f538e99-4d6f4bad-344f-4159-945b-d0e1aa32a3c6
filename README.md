@@ -129,6 +129,39 @@ DATABASE_URL="sqlite:////tmp/shenyin.db" uvicorn app.main:app --port 8000
 python3 scripts/walkthrough.py http://127.0.0.1:8000
 ```
 
+### 4.1 核对确认/放弃的两种入账顺序（并发修复演示）
+
+`resolve` 与 `abandon` 对同一条核对构成竞争。修复后以 SQL 条件更新
+（`UPDATE reviews ... WHERE id=? AND status='open'`，按 `rowcount` 仲裁）
+保证两种先后顺序都落到一致状态：
+
+| 落库顺序 | 落败方响应 | 最终状态 |
+|---|---|---|
+| 放弃先落库 | 迟到的 `resolve` → `409 review_closed`（回显 `status=abandoned`） | 旧核对 `abandoned`；本次定音不写、内联补录候选随事务回滚；**放弃后重新发起的新核对保持 `open`**，牵连唱段入账仍返回 `409 review_in_progress`，直到新核对结束 |
+| 确认先落库 | 迟到的 `abandon` → `200`，`outcome=already_resolved`，响应附当前 `decision` | 核对保持 `resolved`、定音保留；迟到放弃不会把状态覆盖成 `abandoned`；唱段可按定音入账 |
+
+另外两条不变量：
+
+- **补录候选随成功定音一起保存**：`resolve` 请求体内联 `reading` 时，新候选在
+  只读试算阶段不入库（以内存覆盖参与求解），试算通过、状态认领胜出后才与
+  `Decision` 同一事务提交；任何失败（核对被放弃、无解、认领失败）都整体回滚。
+- **核对无解时保留原定音与开放状态**：`resolve` 在写入前试算、写入后还会用
+  落库时刻的全部定音（含并发提交的其他定音）复核一次；无解返回
+  `409 no_solution`，原定音不动，核对仍是 `open`，编校可改拟议或放弃。
+
+一键演示脚本（仅标准库，自建带时间戳的独立演示折，可重复执行；含 8 对
+真实 HTTP 线程的 resolve/abandon 竞争仲裁）：
+
+```bash
+docker compose up --build          # 挂载 ./data:/app/data，入口自动 seed
+python3 scripts/review_order_demo.py http://127.0.0.1:8000
+# 实测输出：31 项断言全部通过（顺序一 14 项、顺序二+补录失败 11 项、
+# /docs 2 项、并发仲裁 4 项），竞争中每个词义都有唯一赢家且终态一致。
+```
+
+也可以直接在 http://localhost:8000/docs 按 `POST /api/reviews/{id}/abandon`
+与 `POST /api/reviews/{id}/resolve` 的中文说明手工复演。
+
 ---
 
 ## 5. 主要接口
@@ -139,9 +172,9 @@ python3 scripts/walkthrough.py http://127.0.0.1:8000
 | `GET /api/acts` / `GET /api/acts/{code}` | 折列表 / 全量档案 |
 | `GET /api/acts/{code}/audit` | **核心查询**：各句全部候选读法及 `tone_matches_line`、`tone_eligible`、`compatible_with_act`、`is_current_decision`，附分量解与冲突 |
 | `GET /api/passages/{code}/audit` | 单唱段视角的审音结果（含整个牵连分量） |
-| `POST /api/senses/{code}/check` | 发起/更新一处核对（可带 `reading_id`/`reading_code` 拟议读法，返回可行性预览） |
-| `POST /api/reviews/{id}/resolve` | 核对后确认/更正（请求体同 decision），与其他定音一并求解核对 |
-| `POST /api/reviews/{id}/abandon` | 放弃核对 |
+| `POST /api/senses/{code}/check` | 发起/更新一处核对（可带 `reading_id`/`reading_code` 拟议读法，返回可行性预览）；已有 open 核对时复用并更新 |
+| `POST /api/reviews/{id}/resolve` | 核对后确认/更正（请求体同 decision，支持内联补录候选）；试算只读、落库时按最新定音复核，再以条件 UPDATE 原子认领**本条**核对。核对已被放弃先落库 → `409 review_closed`，定音与补录候选整体回滚；无解 → `409 no_solution` 且核对保持 `open` |
+| `POST /api/reviews/{id}/abandon` | 放弃核对：`open→abandoned` 条件更新原子落库（`outcome=abandoned`）；重复放弃幂等（`already_abandoned`）；若确认已先落库则**不覆盖** resolved，返回 200 `outcome=already_resolved` 并回显 `decision` |
 | `POST /api/senses/{code}/decision` | 直接确认/更正；读法三选一：`reading_id` / `reading_code` / 内联 `reading`（当场补候选） |
 | `GET /api/senses/{code}` | 词义详情（候选、当前定音、开放核对） |
 | `POST /api/passages/{code}/ledger` | 唱段确认入账（核对状态/定音/可行性三道检查；重复确认幂等；定音变更后旧快照标记 `stale`，再次确认刷新版本） |
@@ -189,9 +222,12 @@ curl -X POST http://localhost:8000/api/acts -H 'Content-Type: application/json' 
 ```
 
 错误码还有：`review_in_progress`（409，含 `checking_senses`）、
-`unset_senses`（409，含 `missing_senses`）、`review_closed`（409）、
+`unset_senses`（409，含 `missing_senses`）、`review_closed`（409：对已结束
+核对重复 resolve，或竞争中确认的条件认领失败；负载含当前 `review` 终态）、
 `not_found`（404）、`reading_not_found`（404）、`code_conflict`（409）；
-请求体校验失败由 FastAPI 返回 422。
+请求体校验失败由 FastAPI 返回 422。注意 `abandon` 对已 resolved 的核对
+按幂等 reconcile 返回 200（`outcome=already_resolved`）而非 409，以保证
+迟到放弃不覆盖已确认状态。
 
 ---
 
@@ -199,16 +235,21 @@ curl -X POST http://localhost:8000/api/acts -H 'Content-Type: application/json' 
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q          # 20 个用例：求解器规则 + API 全流程 + 持久化
+python -m pytest -q          # 28 个用例：求解器规则 + API 全流程 + 持久化 + 核对竞争回归
 ```
 
 `tests/test_solver.py` 覆盖平仄过滤、跨句矛盾、连通分量拆分、同韵链条冲突、
 定音钉韵冲突等；`tests/test_api.py` 用临时 SQLite + TestClient 覆盖录入校验、
 审计候选、核对/隔离入账/确认/错误更正保留原定音、内联新读法事务回滚、
-跨进程重启持久化与 `/docs`。
+跨进程重启持久化与 `/docs`；`tests/test_review_race.py`（本轮新增 8 个）覆盖
+放弃后重新发起、迟到旧确认 `409 review_closed` 且补录候选回滚、新核对继续挡账、
+确认先落库后迟到放弃回显 resolved、内联可行候选随定音保存、无解保留原定音与
+开放核对、重复放弃幂等、双会话确定性交错，以及 12 对多线程
+resolve/abandon 竞争的唯一赢家不变量（重复运行稳定）。
 
-`scripts/walkthrough.py` 是对**真实 uvicorn 进程**的 24 项 HTTP 断言走查
-（本仓库交付前已实测全部通过，见 `DELIVERY.md`）。
+`scripts/walkthrough.py` 是对**真实 uvicorn 进程**的 24 项 HTTP 断言走查；
+`scripts/review_order_demo.py` 是本轮新增的两种入账顺序 + 并发仲裁演示
+（31 项断言，标准库实现，可对 Docker Compose 栈直接运行）。
 
 ## 7. 目录结构
 
@@ -224,8 +265,10 @@ app/
   seed.py        # 幂等种子脚本（--reset 可重建）
 scripts/
   docker-entrypoint.sh
-  walkthrough.py # 真实 HTTP 端到端走查
-tests/           # pytest 单元 + API 测试
+  walkthrough.py        # 真实 HTTP 端到端走查（24 项断言）
+  review_order_demo.py  # 确认/放弃两种入账顺序 + 并发仲裁演示（31 项断言）
+tests/                  # pytest 单元 + API + 竞争回归（28 个用例）
+  conftest.py  test_solver.py  test_api.py  test_review_race.py
 Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 ```
 
@@ -233,7 +276,9 @@ Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 
 - 韵部按录入字符串精确匹配，未内置韵书/十三辙映射与多音字自动注音；
 - 平仄为句末单字二分类（平/仄），未建模句内平仄谱；
-- 暂无鉴权与多编校并发锁（SQLite 单文件、请求级会话）；
+- 暂无鉴权与编校身份控制（`reviewer` 仅为记录字段）；核对确认/放弃的状态
+  转移已用 SQLite 条件 UPDATE 做原子仲裁（写锁等待 30s），可正确处理两个
+  编校的确认/放弃竞争，但未做跨请求的业务级排队/审计事件流；
 - 定音/入账保留当前状态与快照，未做完整的操作审计历史（入账快照有版本号与
   `stale` 标记）；
 - 表结构由 `Base.metadata.create_all` 建立，未引入 Alembic 迁移。
